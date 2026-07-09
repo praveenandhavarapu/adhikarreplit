@@ -53,10 +53,13 @@ export function useVoiceCapture(
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
-  const transcriptRef = useRef<string>('');
+  const transcriptRef = useRef<string>('');   // accumulated FINAL results
+  const interimRef = useRef<string>('');       // latest not-yet-final partial
   const startedAtRef = useRef<number>(0);
   const recognitionRef = useRef<any>(null);
   const mimeRef = useRef<string>('');
+  const stoppingRef = useRef<boolean>(false);  // user tapped stop
+  const finalizeRef = useRef<() => void>(() => {}); // set per-recording
 
   useEffect(() => {
     setSupported(
@@ -75,6 +78,8 @@ export function useVoiceCapture(
   const start = useCallback(async () => {
     chunksRef.current = [];
     transcriptRef.current = '';
+    interimRef.current = '';
+    stoppingRef.current = false;
     const mime = pickMime();
     mimeRef.current = mime;
 
@@ -93,22 +98,53 @@ export function useVoiceCapture(
       onDone({ blob, mime: usedMime, transcript: transcriptRef.current.trim(), durationMs });
     };
 
-    // Parallel silent transcription (best-effort).
+    // finalize(): fold any trailing partial into the transcript, then stop the
+    // recorder (which delivers the clip + full transcript via onstop). Guarded
+    // so the onend handler and the safety timeout can't fire it twice.
+    let finalized = false;
+    const finalize = () => {
+      if (finalized) return;
+      finalized = true;
+      const leftover = interimRef.current.trim();
+      if (leftover) transcriptRef.current += (transcriptRef.current ? ' ' : '') + leftover;
+      try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* no-op */ }
+    };
+    finalizeRef.current = finalize;
+
+    // Parallel silent transcription (best-effort). We keep FINAL results and
+    // restart recognition whenever Chrome ends it on a pause, so long notes with
+    // multiple sentences are captured — not just the first phrase.
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SR) {
       try {
         const rec = new SR();
         rec.lang = LOCALE[lang] || 'hi-IN';
         rec.continuous = true;
-        rec.interimResults = false;
+        rec.interimResults = true;
         rec.maxAlternatives = 1;
         rec.onresult = (e: any) => {
+          let interim = '';
           for (let i = e.resultIndex; i < e.results.length; i++) {
-            const chunk = e.results[i][0]?.transcript || '';
-            if (chunk) transcriptRef.current += (transcriptRef.current ? ' ' : '') + chunk.trim();
+            const r = e.results[i];
+            const t = r[0]?.transcript || '';
+            if (!t) continue;
+            if (r.isFinal) {
+              transcriptRef.current += (transcriptRef.current ? ' ' : '') + t.trim();
+              interimRef.current = '';
+            } else {
+              interim += t;
+            }
+          }
+          if (interim) interimRef.current = interim.trim();
+        };
+        rec.onend = () => {
+          if (stoppingRef.current) {
+            finalize();               // user stopped → wrap up with final text
+          } else if (recorder.state === 'recording') {
+            try { rec.start(); } catch { /* already restarting */ }
           }
         };
-        rec.onerror = () => { /* keep recording audio even if STT fails */ };
+        rec.onerror = () => { /* keep recording audio; onend drives recovery */ };
         recognitionRef.current = rec;
         rec.start();
       } catch { /* STT unavailable — audio still records */ }
@@ -120,7 +156,16 @@ export function useVoiceCapture(
   }, [lang, onDone, cleanup]);
 
   const stop = useCallback(() => {
-    try { recorderRef.current?.stop(); } catch { setRecording(false); }
+    stoppingRef.current = true;
+    const rec = recognitionRef.current;
+    if (rec) {
+      // Ask recognition to stop; its onend fires the final result then finalize.
+      try { rec.stop(); } catch { finalizeRef.current(); }
+      // Safety net: if onend never arrives (some browsers), finalize anyway.
+      setTimeout(() => finalizeRef.current(), 1400);
+    } else {
+      finalizeRef.current();
+    }
   }, []);
 
   useEffect(() => () => cleanup(), [cleanup]);

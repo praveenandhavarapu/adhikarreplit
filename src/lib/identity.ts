@@ -46,3 +46,24 @@ export function updateStoredName(name: string): void {
 export function normalizePhone(raw: string): string {
   return (raw || '').replace(/\D/g, '');
 }
+
+// ---- language persistence ---------------------------------------------------
+// The language is asked ONCE per device; afterwards the chat opens directly in
+// the stored language. The top-right toggle updates it via saveStoredLang.
+const LANG_KEY = 'adhikar.lang.v1';
+
+export function getStoredLang(): string | null {
+  try {
+    return localStorage.getItem(LANG_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredLang(lang: string): void {
+  try {
+    localStorage.setItem(LANG_KEY, lang);
+  } catch {
+    /* storage unavailable — language just won't persist this session */
+  }
+}
